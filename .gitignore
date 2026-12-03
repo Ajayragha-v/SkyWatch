@@ -15,8 +15,8 @@ build/
 
 # Environment & Secrets
 .env
-.env.local
-.env.*.local
+.env.*
+!.env.example
 
 # Local Data Cache & Checkpoints
 data/raw/*.json

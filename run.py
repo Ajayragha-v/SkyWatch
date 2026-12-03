@@ -1,4 +1,4 @@
-"""Run BIGCHUNK 2.0 FastAPI backend server."""
+"""Run the SkyWatch FastAPI backend server."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from backend.config.settings import settings
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="BIGCHUNK 2.0 FastAPI Backend")
+    parser = argparse.ArgumentParser(description="SkyWatch FastAPI Backend")
     parser.add_argument("--host", type=str, default=settings.HOST)
     parser.add_argument("--port", type=int, default=settings.PORT)
     parser.add_argument("--reload", action="store_true", default=settings.DEBUG)

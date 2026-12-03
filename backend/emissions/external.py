@@ -46,6 +46,7 @@ class ExternalEmissionsModel:
         "active fire detections (FRP, distance, wind direction alignment, transport lag). "
         "Not a direct pollutant concentration measurement."
     )
+    CALM_WIND_THRESHOLD_MS = 0.1
 
     def __init__(
         self,
@@ -53,6 +54,7 @@ class ExternalEmissionsModel:
         pm10_to_pm25_smoke_ratio: float = 1.18,
         no2_to_pm25_smoke_ratio: float = 0.08,
     ) -> None:
+        """Store configurable priors; FRP scale units are µg m⁻² hr⁻¹ per (MW km⁻¹⋅⁵)."""
         self.frp_to_pm25_flux_scale = frp_to_pm25_flux_scale
         self.pm10_to_pm25_smoke_ratio = pm10_to_pm25_smoke_ratio
         self.no2_to_pm25_smoke_ratio = no2_to_pm25_smoke_ratio
@@ -71,6 +73,7 @@ class ExternalEmissionsModel:
         forcing = np.zeros(n_steps, dtype=np.float64)
         if n_steps == 0 or not detections:
             return forcing, {
+                "status": "ok",
                 "total_detections": len(detections),
                 "upwind_aligned_count": 0,
                 "total_frp_mw": round(sum(float(d.get("frp_mw", 0.0)) for d in detections), 2),
@@ -81,22 +84,37 @@ class ExternalEmissionsModel:
         norm_hours = [_floor_hour_utc(ts) for ts in timestamps_utc]
         hour_to_idx = {ts: idx for idx, ts in enumerate(norm_hours)}
 
-        ws_arr = (
-            np.maximum(np.asarray(wind_speed_ms, dtype=float), 0.5)
-            if wind_speed_ms is not None and len(wind_speed_ms) == n_steps
-            else np.full(n_steps, 2.5, dtype=float)
-        )
-        wd_arr = (
-            np.asarray(wind_direction_deg, dtype=float)
-            if wind_direction_deg is not None and len(wind_direction_deg) == n_steps
-            else np.full(n_steps, 310.0, dtype=float)
-        )
+        if wind_speed_ms is None or wind_direction_deg is None:
+            return forcing, {
+                "status": "unavailable",
+                "warning": "FIRMS transport forcing requires measured or forecast wind speed and direction; no wind prior was substituted.",
+                "total_detections": len(detections),
+                "upwind_aligned_count": 0,
+                "total_frp_mw": round(sum(float(d.get("frp_mw", 0.0)) for d in detections), 2),
+                "mean_transport_hours": None,
+                "annotated_hotspots": [],
+            }
+        ws_arr = np.asarray(wind_speed_ms, dtype=float)
+        wd_arr = np.asarray(wind_direction_deg, dtype=float)
+        if ws_arr.shape != (n_steps,) or wd_arr.shape != (n_steps,):
+            return forcing, {
+                "status": "unavailable",
+                "warning": "FIRMS transport forcing requires wind arrays aligned to the hourly timeline.",
+                "total_detections": len(detections),
+                "upwind_aligned_count": 0,
+                "total_frp_mw": round(sum(float(d.get("frp_mw", 0.0)) for d in detections), 2),
+                "mean_transport_hours": None,
+                "annotated_hotspots": [],
+            }
+        wind_valid = np.isfinite(ws_arr) & (ws_arr >= 0.0) & np.isfinite(wd_arr)
         wind_to_arr = (wd_arr + 180.0) % 360.0
 
         annotated: List[Dict[str, Any]] = []
         upwind_count = 0
         total_frp = 0.0
         transit_hours_list: List[float] = []
+        invalid_time_count = 0
+        calm_or_missing_wind_count = 0
 
         t0 = norm_hours[0]
         t_end = norm_hours[-1]
@@ -115,7 +133,8 @@ class ExternalEmissionsModel:
                 acq_ts = datetime.fromisoformat(str(raw_acq).replace("Z", "+00:00"))
                 acq_hour = _floor_hour_utc(acq_ts)
             except (TypeError, ValueError):
-                acq_hour = t0
+                invalid_time_count += 1
+                continue
 
             if acq_hour in hour_to_idx:
                 start_idx = hour_to_idx[acq_hour]
@@ -124,15 +143,28 @@ class ExternalEmissionsModel:
             else:
                 start_idx = n_steps - 1
 
-            mean_ws_ms = float(np.nanmean(ws_arr[start_idx : min(start_idx + 24, n_steps)]))
-            ws_kmh = max(3.0, mean_ws_ms * 3.6)
+            wind_window = slice(start_idx, min(start_idx + 24, n_steps))
+            window_mask = wind_valid[wind_window]
+            if not np.any(window_mask):
+                calm_or_missing_wind_count += 1
+                continue
+            mean_ws_ms = float(np.mean(ws_arr[wind_window][window_mask]))
+            if mean_ws_ms < self.CALM_WIND_THRESHOLD_MS:
+                calm_or_missing_wind_count += 1
+                continue
+            ws_kmh = mean_ws_ms * 3.6
             lag_hours = int(round(dist_km / ws_kmh))
             arrival_ts = acq_hour + timedelta(hours=lag_hours)
 
             if t0 <= arrival_ts <= t_end and arrival_ts in hour_to_idx:
                 arr_idx = hour_to_idx[arrival_ts]
-                alignment = max(0.0, math.cos(math.radians(wind_to_arr[arr_idx] - bearing)))
-                is_upwind = alignment > 0.35
+                if not wind_valid[arr_idx]:
+                    calm_or_missing_wind_count += 1
+                    is_upwind = False
+                    alignment = 0.0
+                else:
+                    alignment = max(0.0, math.cos(math.radians(wind_to_arr[arr_idx] - bearing)))
+                    is_upwind = alignment > 0.35
                 if is_upwind:
                     upwind_count += 1
                     transit_hours_list.append(round(dist_km / ws_kmh, 1))
@@ -142,7 +174,11 @@ class ExternalEmissionsModel:
                     if 0 <= idx < n_steps:
                         forcing[idx] += weight * base_contrib
             else:
-                alignment0 = max(0.0, math.cos(math.radians(wind_to_arr[0] - bearing)))
+                if not wind_valid[0]:
+                    calm_or_missing_wind_count += 1
+                    alignment0 = 0.0
+                else:
+                    alignment0 = max(0.0, math.cos(math.radians(wind_to_arr[0] - bearing)))
                 is_upwind = alignment0 > 0.35
                 if is_upwind and acq_hour <= t0 and (t0 - acq_hour) <= timedelta(hours=36):
                     upwind_count += 1
@@ -150,6 +186,8 @@ class ExternalEmissionsModel:
                     hours_since_acq = (t0 - acq_hour).total_seconds() / 3600.0
                     if abs(hours_since_acq - dist_km / ws_kmh) <= 18.0:
                         for idx in range(min(18, n_steps)):
+                            if not wind_valid[idx]:
+                                continue
                             align_h = max(0.0, math.cos(math.radians(wind_to_arr[idx] - bearing)))
                             decay = math.exp(-idx / 12.0)
                             forcing[idx] += 0.35 * decay * (frp / (dist_km**1.5)) * align_h
@@ -165,11 +203,15 @@ class ExternalEmissionsModel:
             )
 
         summary = {
+            "status": "ok" if calm_or_missing_wind_count == 0 and invalid_time_count == 0 else "partial",
             "total_detections": len(detections),
             "upwind_aligned_count": upwind_count,
             "total_frp_mw": round(total_frp, 2),
             "mean_transport_hours": round(float(np.mean(transit_hours_list)), 1) if transit_hours_list else None,
             "annotated_hotspots": sorted(annotated, key=lambda d: d.get("frp_mw", 0.0), reverse=True)[:50],
+            "invalid_acquisition_time_count": invalid_time_count,
+            "calm_or_missing_wind_count": calm_or_missing_wind_count,
+            "wind_convention": "meteorological direction from; plume advection is aligned with direction to (from + 180°)",
         }
         return forcing, summary
 

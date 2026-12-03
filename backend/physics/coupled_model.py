@@ -48,13 +48,25 @@ class CoupledAtmosphericPhysicsModel:
     ) -> Dict[str, Any]:
         """Evaluate all four coupled modules at a given state [PM2.5, PM10, NO2, O3]."""
         pm25, pm10, no2, o3 = [float(x) for x in state]
-        pbl_raw = float(met_row.get("pbl_height_m", 300.0))
-        temp_raw = float(met_row.get("temperature_2m_c", 20.0))
-        rh = float(met_row.get("relative_humidity_pct", 65.0))
-        ws = float(met_row.get("wind_speed_10m_ms", 2.0))
-        sw_rad = float(met_row.get("sw_radiation_wm2", 0.0))
-        rain = float(met_row.get("precipitation_mm", 0.0))
-        surf_elev = float(met_row.get("surface_elevation_m", 215.0))
+        required_fields = (
+            "pbl_height_m",
+            "temperature_2m_c",
+            "relative_humidity_pct",
+            "wind_speed_10m_ms",
+            "sw_radiation_wm2",
+            "precipitation_mm",
+        )
+        missing = [key for key in required_fields if met_row.get(key) is None]
+        if missing:
+            raise ValueError(f"Missing required meteorological inputs: {', '.join(missing)}")
+        pbl_raw = float(met_row["pbl_height_m"])
+        temp_raw = float(met_row["temperature_2m_c"])
+        rh = float(met_row["relative_humidity_pct"])
+        ws = float(met_row["wind_speed_10m_ms"])
+        sw_rad = float(met_row["sw_radiation_wm2"])
+        rain = float(met_row["precipitation_mm"])
+        surf_elev_value = met_row.get("surface_elevation_m")
+        surf_elev = float(surf_elev_value) if surf_elev_value is not None else None
 
         # Initial unperturbed inversion check for feedback stratification sensitivity
         inv_raw = self.inversion.compute(

@@ -1,4 +1,4 @@
-"""BIGCHUNK 2.0 (SkyWatch) FastAPI Application Entry Point."""
+"""SkyWatch FastAPI application entry point."""
 
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
 )
-logger = logging.getLogger("bigchunk.api")
+logger = logging.getLogger("skywatch.api")
 
 
 @asynccontextmanager
@@ -48,7 +48,7 @@ app.add_middleware(
 app.include_router(api_router, prefix="/api")
 
 
-@app.get("/", summary="BIGCHUNK 2.0 Root Discovery")
+@app.get("/", summary="SkyWatch API Discovery")
 async def root() -> Dict[str, Any]:
     return {
         "project": settings.PROJECT_NAME,
@@ -75,9 +75,10 @@ async def root() -> Dict[str, Any]:
 
 @app.exception_handler(Exception)
 async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:
-    safe_msg = settings.redact_secrets(str(exc))
-    logger.error("Unhandled error on %s %s: %s", request.method, request.url.path, safe_msg, exc_info=True)
+    logger.error(
+        "Unhandled error on %s %s (%s)", request.method, request.url.path, type(exc).__name__
+    )
     return JSONResponse(
         status_code=500,
-        content={"error": "Internal Server Error", "message": safe_msg},
+        content={"error": "Internal Server Error", "message": "The request could not be completed."},
     )

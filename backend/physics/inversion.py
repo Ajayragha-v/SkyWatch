@@ -57,9 +57,11 @@ class InversionDiagnosticsCalculator:
     @staticmethod
     def extract_vertical_profile(
         hourly_record: Dict[str, Any],
-        surface_elevation_m: float = 215.0,
+        surface_elevation_m: Optional[float] = None,
     ) -> List[Tuple[float, float, str]]:
         """Extract sorted `(altitude_agl_m, temperature_c, level_label)` points above surface."""
+        if surface_elevation_m is None or not math.isfinite(float(surface_elevation_m)):
+            return []
         profile: List[Tuple[float, float, str]] = []
         t2m = hourly_record.get("temperature_2m")
         if t2m is None:
@@ -96,7 +98,7 @@ class InversionDiagnosticsCalculator:
         hourly_record: Dict[str, Any],
         pbl_height_m: float,
         wind_speed_ms: float,
-        surface_elevation_m: float = 215.0,
+        surface_elevation_m: Optional[float] = None,
         aerosol_temp_delta_c: float = 0.0,
     ) -> Dict[str, Any]:
         """Compute inversion strength, layer depth, PBL height, and atmospheric trapping indicator."""

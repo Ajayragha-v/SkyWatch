@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 from zoneinfo import ZoneInfo
 
@@ -28,6 +28,19 @@ from backend.pinn.inference import PINNInferenceEngine
 from backend.pinn.network import BC_COLUMNS, STATE_COLUMNS
 
 IST_ZONE = ZoneInfo("Asia/Kolkata")
+REQUIRED_FORECAST_WEATHER_FIELDS = (
+    "wind_speed_10m_ms",
+    "wind_direction_10m_deg",
+    "precipitation_mm",
+    "pbl_height_m",
+    "temperature_2m_c",
+    "relative_humidity_pct",
+    "sw_radiation_wm2",
+)
+
+# Legacy regional initialization priors retained for model startup only. They are
+# not sensor measurements; repository history does not document a verifiable source.
+REGIONAL_POLLUTANT_PRIORS_UGM3 = {"pm25": 115.0, "pm10": 210.0, "no2": 58.0, "o3": 24.0}
 
 
 class ForecastEngine:
@@ -57,33 +70,49 @@ class ForecastEngine:
     def _seed_initial_state(
         self,
         dataset_cols: Dict[str, Any],
+        timestamps_utc: List[datetime],
         target_ist_hour: int,
-    ) -> Tuple[np.ndarray, str, List[str]]:
-        """Determine initial state [PM2.5, PM10, NO2, O3] without inventing fake sensor claims."""
+        now_utc: datetime,
+    ) -> Tuple[np.ndarray, str, List[str], Dict[str, Dict[str, Any]]]:
+        """Seed [PM2.5, PM10, NO2, O3] with explicit measurement/estimate/prior provenance."""
         warnings: List[str] = []
         x0 = np.zeros(4, dtype=float)
         found_live = [False, False, False, False]
+        seed_provenance: Dict[str, Dict[str, Any]] = {}
 
         for idx, sp in enumerate(STATE_COLUMNS):
             arr = dataset_cols.get(sp)
             if arr is not None:
                 arr_f = np.asarray(arr, dtype=np.float64)
-                valid_idx = np.where(np.isfinite(arr_f) & (arr_f >= 0.5))[0]
+                valid_idx = np.asarray(
+                    [i for i, ts in enumerate(timestamps_utc[: len(arr_f)]) if ts <= now_utc and np.isfinite(arr_f[i]) and arr_f[i] >= 0.5],
+                    dtype=int,
+                )
                 if valid_idx.size > 0:
-                    x0[idx] = float(arr_f[valid_idx[-1]])
+                    observation_idx = int(valid_idx[-1])
+                    x0[idx] = float(arr_f[observation_idx])
                     found_live[idx] = True
+                    age_hours = max(0.0, (now_utc - timestamps_utc[observation_idx]).total_seconds() / 3600.0)
+                    seed_provenance[sp] = {
+                        "classification": "measured_observation",
+                        "source": "OpenAQ ground station observations",
+                        "timestamp_utc": timestamps_utc[observation_idx].isoformat(),
+                        "age_hours": round(age_hours, 1),
+                        "fallback_used": False,
+                    }
 
         if all(found_live):
-            return x0, "openaq_live_observations", warnings
+            return x0, "openaq_observations", warnings, seed_provenance
 
         # Load local historical dataset climatology for any missing species
         hist_cols = self.parquet_store.load_columns("historical_gnoida_6978.parquet", processed=True)
         if hist_cols is None:
             hist_cols = self.parquet_store.load_columns("gnoida_6978_coupled_master.parquet", processed=False)
 
-        climatology_defaults = {"pm25": 115.0, "pm10": 210.0, "no2": 58.0, "o3": 24.0}
         if hist_cols is not None:
-            raw_ts = hist_cols.get("timestamp_utc") or hist_cols.get("timestamp") or []
+            raw_ts = hist_cols.get("timestamp_utc")
+            if raw_ts is None:
+                raw_ts = hist_cols.get("timestamp", [])
             ist_hours = np.array(
                 [
                     (parse_utc_hour(t).astimezone(IST_ZONE).hour if parse_utc_hour(t) else -1)
@@ -96,28 +125,109 @@ class ForecastEngine:
                     continue
                 if sp in hist_cols:
                     vals = np.asarray(hist_cols[sp], dtype=np.float64)
-                    hour_vals = vals[(ist_hours == target_ist_hour) & np.isfinite(vals) & (vals >= 0.5)]
+                    valid_vals = np.isfinite(vals) & (vals >= 0.5)
+                    hour_vals = vals[(ist_hours == target_ist_hour) & valid_vals]
                     if hour_vals.size > 0:
                         x0[idx] = float(np.median(hour_vals))
+                        seed_provenance[sp] = {
+                            "classification": "historical_estimate",
+                            "source": "historical_gnoida climatology, matching IST hour",
+                            "fallback_used": True,
+                        }
                     else:
-                        valid_all = vals[np.isfinite(vals) & (vals >= 0.5)]
-                        x0[idx] = float(np.median(valid_all)) if valid_all.size > 0 else climatology_defaults[sp]
+                        valid_all = vals[valid_vals]
+                        if valid_all.size > 0:
+                            x0[idx] = float(np.median(valid_all))
+                            seed_provenance[sp] = {
+                                "classification": "historical_estimate",
+                                "source": "historical_gnoida climatology, all valid hours",
+                                "fallback_used": True,
+                            }
+                        else:
+                            x0[idx] = REGIONAL_POLLUTANT_PRIORS_UGM3[sp]
+                            seed_provenance[sp] = {
+                                "classification": "fallback_prior",
+                                "source": "legacy regional model prior; calibration source not documented in repository",
+                                "fallback_used": True,
+                                "value_ugm3": x0[idx],
+                            }
                 else:
-                    x0[idx] = climatology_defaults[sp]
-            seed_source = "mixed_openaq_and_historical_climatology" if any(found_live) else "historical_gnoida_climatology_seed"
+                    x0[idx] = REGIONAL_POLLUTANT_PRIORS_UGM3[sp]
+                    seed_provenance[sp] = {
+                        "classification": "fallback_prior",
+                        "source": "legacy regional model prior; calibration source not documented in repository",
+                        "fallback_used": True,
+                        "value_ugm3": x0[idx],
+                    }
+            seed_source = "mixed_openaq_and_historical_estimate" if any(found_live) else "historical_gnoida_estimate"
         else:
             for idx, sp in enumerate(STATE_COLUMNS):
                 if not found_live[idx]:
-                    x0[idx] = climatology_defaults[sp]
-            seed_source = "mixed_openaq_and_prior_seed" if any(found_live) else "regional_prior_seed"
+                    x0[idx] = REGIONAL_POLLUTANT_PRIORS_UGM3[sp]
+                    seed_provenance[sp] = {
+                        "classification": "fallback_prior",
+                        "source": "legacy regional model prior; calibration source not documented in repository",
+                        "fallback_used": True,
+                        "value_ugm3": x0[idx],
+                    }
+            seed_source = "mixed_openaq_and_regional_prior" if any(found_live) else "regional_prior"
 
         missing_species = [STATE_COLUMNS[i].upper() for i, ok in enumerate(found_live) if not ok]
         warnings.append(
             f"Live OpenAQ observations unavailable for {', '.join(missing_species)}; "
-            f"initial state seeded via {seed_source} (not live sensor telemetry)."
+            f"initial state uses historical estimates or explicitly identified regional priors ({seed_source}); "
+            "these are not live sensor telemetry."
         )
+        if any(item["classification"] == "fallback_prior" for item in seed_provenance.values()):
+            warnings.append(
+                "One or more initial pollutant concentrations use legacy regional model priors whose calibration source is not documented."
+            )
         x0[1] = max(x0[1], x0[0])
-        return x0, seed_source, warnings
+        return x0, seed_source, warnings, seed_provenance
+
+    @staticmethod
+    def _select_future_weather_indices(
+        timestamps_utc: List[datetime],
+        columns: Dict[str, Any],
+        now_utc: datetime,
+        required_hours: int = 72,
+    ) -> Tuple[List[int], int, Dict[str, int]]:
+        """Return a contiguous future hourly prefix with complete weather inputs."""
+        future_indices = [i for i, ts in enumerate(timestamps_utc) if ts > now_utc]
+        missing_counts = {field: 0 for field in REQUIRED_FORECAST_WEATHER_FIELDS}
+        for idx in future_indices:
+            for field in REQUIRED_FORECAST_WEATHER_FIELDS:
+                values = columns.get(field)
+                try:
+                    value = float(values[idx]) if values is not None and idx < len(values) else float("nan")
+                except (TypeError, ValueError, IndexError):
+                    value = float("nan")
+                if not math.isfinite(value):
+                    missing_counts[field] += 1
+
+        selected: List[int] = []
+        previous: Optional[datetime] = None
+        for idx in future_indices:
+            timestamp = timestamps_utc[idx]
+            if previous is not None and timestamp - previous != timedelta(hours=1):
+                break
+            row_complete = True
+            for field in REQUIRED_FORECAST_WEATHER_FIELDS:
+                values = columns.get(field)
+                try:
+                    value = float(values[idx]) if values is not None and idx < len(values) else float("nan")
+                except (TypeError, ValueError, IndexError):
+                    value = float("nan")
+                if not math.isfinite(value):
+                    row_complete = False
+                    break
+            if not row_complete:
+                break
+            selected.append(idx)
+            previous = timestamp
+            if len(selected) == required_hours:
+                break
+        return selected, len(future_indices), missing_counts
 
     async def refresh_all_sources(
         self,
@@ -190,6 +300,11 @@ class ForecastEngine:
             return {
                 "status": "unavailable",
                 "message": "Meteorological forecast from Open-Meteo is unavailable and no local cache exists.",
+                "forecast_horizon": {
+                    "required_forecast_hours": settings.FORECAST_HORIZON_HOURS,
+                    "available_forecast_hours": 0,
+                    "future_weather_records": 0,
+                },
                 "sources": {
                     "open_meteo": weather_pt.get("_meta"),
                     "openaq": openaq_res.get("_meta"),
@@ -199,14 +314,53 @@ class ForecastEngine:
 
         ts_utc_all: List[datetime] = dataset["timestamps_utc"]
         cols = dataset["columns"]
-        now_hour = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
-
-        # Select 72 upcoming hours starting at current UTC hour (or trailing 72h if older cache)
-        future_indices = [i for i, ts in enumerate(ts_utc_all) if ts >= now_hour]
-        if len(future_indices) >= settings.FORECAST_HORIZON_HOURS:
-            horizon_idx = future_indices[: settings.FORECAST_HORIZON_HOURS]
-        else:
-            horizon_idx = list(range(max(0, len(ts_utc_all) - settings.FORECAST_HORIZON_HOURS), len(ts_utc_all)))
+        now_utc = datetime.now(timezone.utc)
+        horizon_idx, future_weather_records, missing_weather_fields = self._select_future_weather_indices(
+            timestamps_utc=ts_utc_all,
+            columns=cols,
+            now_utc=now_utc,
+            required_hours=settings.FORECAST_HORIZON_HOURS,
+        )
+        if len(horizon_idx) < settings.FORECAST_HORIZON_HOURS:
+            available_hours = len(horizon_idx)
+            blocked_timestamp = None
+            if future_weather_records > available_hours:
+                blocked_idx = next(
+                    (
+                        i
+                        for i, ts in enumerate(ts_utc_all)
+                        if ts > now_utc and i not in set(horizon_idx)
+                    ),
+                    None,
+                )
+                blocked_timestamp = ts_utc_all[blocked_idx].isoformat() if blocked_idx is not None else None
+            no_future_data = future_weather_records == 0
+            return {
+                "status": "unavailable" if no_future_data else "incomplete",
+                "message": (
+                    "No future Open-Meteo weather records are available."
+                    if no_future_data
+                    else f"Only {available_hours} contiguous future weather hours are complete; "
+                    f"{settings.FORECAST_HORIZON_HOURS} are required."
+                ),
+                "forecast_horizon": {
+                    "required_forecast_hours": settings.FORECAST_HORIZON_HOURS,
+                    "available_forecast_hours": available_hours,
+                    "future_weather_records": future_weather_records,
+                    "blocked_timestamp_utc": blocked_timestamp,
+                    "missing_weather_field_records": missing_weather_fields,
+                },
+                "location": {"latitude": lat, "longitude": lon, "city": city_name},
+                "sources": {
+                    "open_meteo": weather_pt.get("_meta"),
+                    "openaq": openaq_res.get("_meta"),
+                    "nasa_firms": firms_res.get("_meta"),
+                },
+                "warnings": [
+                    "Historical observations are not substituted for future forecast hours.",
+                    "Missing or non-contiguous meteorological rows stop the forecast window.",
+                ],
+            }
 
         n_horizon = len(horizon_idx)
         ts_horizon = [ts_utc_all[i] for i in horizon_idx]
@@ -217,41 +371,24 @@ class ForecastEngine:
         height_keys = [k for k in cols.keys() if k.startswith("geopotential_height_") and k.endswith("hPa")]
         met_rows: List[Dict[str, Any]] = []
         for idx in horizon_idx:
-            ws_val = float(cols.get("wind_speed_10m_ms", np.full(len(ts_utc_all), 2.0))[idx])
-            if not math.isfinite(ws_val):
-                ws_val = 2.0
+            ws_val = float(cols["wind_speed_10m_ms"][idx])
             if delta_wind_pct != 0.0:
                 ws_val = max(0.15, ws_val * (1.0 + delta_wind_pct / 100.0))
 
-            wd_val = float(cols.get("wind_direction_10m_deg", np.full(len(ts_utc_all), 310.0))[idx])
-            if not math.isfinite(wd_val):
-                wd_val = 310.0
+            wd_val = float(cols["wind_direction_10m_deg"][idx])
 
-            rain_val = float(cols.get("precipitation_mm", np.zeros(len(ts_utc_all)))[idx])
-            if not math.isfinite(rain_val):
-                rain_val = 0.0
+            base_rain_val = float(cols["precipitation_mm"][idx])
+            rain_val = base_rain_val
             if artificial_rain:
                 rain_val += 3.5
 
-            pbl_val = float(cols.get("pbl_height_m", np.full(len(ts_utc_all), 350.0))[idx])
-            if not math.isfinite(pbl_val):
-                pbl_val = 350.0
-
-            t2m_val = float(cols.get("temperature_2m_c", np.full(len(ts_utc_all), 20.0))[idx])
-            if not math.isfinite(t2m_val):
-                t2m_val = 20.0
-
-            rh_val = float(cols.get("relative_humidity_pct", np.full(len(ts_utc_all), 65.0))[idx])
-            if not math.isfinite(rh_val):
-                rh_val = 65.0
-
-            sw_val = float(cols.get("sw_radiation_wm2", np.zeros(len(ts_utc_all)))[idx])
-            if not math.isfinite(sw_val):
-                sw_val = 0.0
-
-            elev_val = float(cols.get("surface_elevation_m", np.full(len(ts_utc_all), 215.0))[idx])
-            if not math.isfinite(elev_val):
-                elev_val = 215.0
+            pbl_val = float(cols["pbl_height_m"][idx])
+            t2m_val = float(cols["temperature_2m_c"][idx])
+            rh_val = float(cols["relative_humidity_pct"][idx])
+            sw_val = float(cols["sw_radiation_wm2"][idx])
+            elev_values = cols.get("surface_elevation_m")
+            elev_candidate = float(elev_values[idx]) if elev_values is not None else float("nan")
+            elev_val = elev_candidate if math.isfinite(elev_candidate) else None
 
             u_w, v_w = calculate_wind_components(ws_val, wd_val)
             row: Dict[str, Any] = {
@@ -267,7 +404,12 @@ class ForecastEngine:
                 "v_wind_10m": v_w,
                 "sw_radiation_wm2": sw_val,
                 "precipitation_mm": rain_val,
+                "precipitation_forecast_mm": base_rain_val,
+                "scenario_added_precipitation_mm": 3.5 if artificial_rain else 0.0,
                 "surface_elevation_m": elev_val,
+                "weather_input_classification": "forecast",
+                "weather_input_source": "Open-Meteo",
+                "weather_source_fetched_at_utc": (weather_pt.get("_meta") or {}).get("fetched_at_utc"),
             }
             for pk in pressure_keys + height_keys:
                 val = float(cols[pk][idx])
@@ -308,28 +450,22 @@ class ForecastEngine:
             ]
 
         # Seed initial concentration vector [PM2.5, PM10, NO2, O3]
-        x0, init_source, seed_warnings = self._seed_initial_state(cols, ts_horizon[0].astimezone(IST_ZONE).hour)
+        x0, init_source, seed_warnings, initial_state_provenance = self._seed_initial_state(
+            cols,
+            ts_utc_all,
+            ts_horizon[0].astimezone(IST_ZONE).hour,
+            now_utc,
+        )
 
         # Run Physics-Only ODE vs Hybrid Physics+PINN trajectories (never trains on forecast)
         traffic_scale = max(0.1, 1.0 + delta_traffic_pct / 100.0)
-        stubble_scale = max(0.0, 1.0 + delta_stubble_pct / 100.0)
         traj_phys, traj_hybrid, uses_pinn = self.pinn.predict_trajectories(
-            x0=x0, u_seq=u_seq, traffic_scale=traffic_scale, stubble_scale=stubble_scale
+            x0=x0, u_seq=u_seq, traffic_scale=traffic_scale, stubble_scale=1.0
         )
-
-        # If wet scavenging artificial rain scenario enabled, run coupled physics tendency adjustments
-        if artificial_rain:
-            for t in range(1, n_horizon):
-                traj_hybrid[t, 0] = max(5.0, traj_hybrid[t, 0] * 0.58)
-                traj_hybrid[t, 1] = max(traj_hybrid[t, 0], traj_hybrid[t, 1] * 0.48)
-                traj_hybrid[t, 2] = max(2.0, traj_hybrid[t, 2] * 0.78)
-                traj_phys[t, 0] = max(5.0, traj_phys[t, 0] * 0.58)
-                traj_phys[t, 1] = max(traj_phys[t, 0], traj_phys[t, 1] * 0.48)
-                traj_phys[t, 2] = max(2.0, traj_phys[t, 2] * 0.78)
 
         # Uncertainty bands via Monte Carlo ensemble
         ens = self.uncertainty.estimate_bands(
-            x0=x0, u_seq=u_seq, traffic_scale=traffic_scale, stubble_scale=stubble_scale
+            x0=x0, u_seq=u_seq, traffic_scale=traffic_scale, stubble_scale=1.0
         )
 
         # Evaluate two-way Aerosol-Weather Feedback & Vertical Inversion Diagnostics at every forecast hour
@@ -447,19 +583,49 @@ class ForecastEngine:
             ]
         )
 
-        # Slice grid_weather_locations to matching horizon indices if available
+        # Use cell-level forecasts only when every cell has complete hourly inputs.
+        # Otherwise the regional grid uses the validated point forecast for all cells.
         grid_locs_raw = weather_grid.get("locations") or []
         grid_locs_sliced = None
+        grid_weather_mode = "point_forecast_for_all_cells"
+        grid_required_fields = (
+            "temperature_2m",
+            "relative_humidity_2m",
+            "precipitation",
+            "shortwave_radiation",
+            "boundary_layer_height",
+            "wind_speed_10m",
+            "wind_direction_10m",
+        )
         if len(grid_locs_raw) == self.grid_model.rows * self.grid_model.cols:
-            grid_locs_sliced = []
+            grid_weather_complete = True
             for loc_obj in grid_locs_raw:
                 h_in = loc_obj.get("hourly") or {}
-                sliced_h = {
-                    k: [v[i] if i < len(v) else v[-1] for i in horizon_idx]
-                    for k, v in h_in.items()
-                    if isinstance(v, list) and v
-                }
-                grid_locs_sliced.append({"hourly": sliced_h})
+                for key in grid_required_fields:
+                    values = h_in.get(key)
+                    for source_idx in horizon_idx:
+                        try:
+                            valid = values is not None and source_idx < len(values) and math.isfinite(float(values[source_idx]))
+                        except (TypeError, ValueError, IndexError):
+                            valid = False
+                        if not valid:
+                            grid_weather_complete = False
+                            break
+                    if not grid_weather_complete:
+                        break
+                if not grid_weather_complete:
+                    break
+            if grid_weather_complete:
+                grid_locs_sliced = []
+                for loc_obj in grid_locs_raw:
+                    h_in = loc_obj.get("hourly") or {}
+                    sliced_h = {
+                        key: [values[i] for i in horizon_idx]
+                        for key, values in h_in.items()
+                        if isinstance(values, list) and values
+                    }
+                    grid_locs_sliced.append({"hourly": sliced_h})
+                grid_weather_mode = "cell_level_open_meteo_forecasts"
 
         init_grid, grid_init_mode = self.grid_model.initialize_cell_concentrations(
             base_state=x0,
@@ -498,6 +664,10 @@ class ForecastEngine:
         }
 
         all_warnings = list(dict.fromkeys(data_quality.get("warnings", []) + seed_warnings))
+        if grid_weather_mode == "point_forecast_for_all_cells":
+            all_warnings.append(
+                "Complete cell-level weather forecasts were unavailable; the regional grid uses the validated point forecast at each cell."
+            )
         for src_name, meta_obj in (
             ("open_meteo", weather_pt.get("_meta")),
             ("openaq", openaq_res.get("_meta")),
@@ -539,6 +709,14 @@ class ForecastEngine:
                 "uses_pinn": uses_pinn,
                 "pinn_status": self.pinn.get_status(),
                 "initial_state_source": init_source,
+                "initial_state_provenance": initial_state_provenance,
+                "physics_baseline": "independent reduced-order ODE rollout",
+                "grid_weather_mode": grid_weather_mode,
+                "uncertainty_method": {
+                    "members": self.uncertainty.n_members,
+                    "interval": "empirical 10th to 90th percentiles",
+                    "perturbations": "Initial concentrations, PBL height, wind speed, temperature, humidity, urban activity, and fire forcing are perturbed in a fixed-seed Monte Carlo ensemble.",
+                },
                 "ensemble_members": self.uncertainty.n_members,
                 "grid_dimensions": f"{grid_rollout['rows']}x{grid_rollout['cols']}",
                 "grid_resolution_km": {"dx_km": grid_rollout["dx_km"], "dy_km": grid_rollout["dy_km"]},
@@ -549,7 +727,21 @@ class ForecastEngine:
                 "openaq": openaq_res.get("_meta"),
                 "nasa_firms": firms_res.get("_meta"),
                 "quality": data_quality,
+                "forecast_weather_inputs": {
+                    "classification": "forecast",
+                    "source": "Open-Meteo",
+                    "required_fields": list(REQUIRED_FORECAST_WEATHER_FIELDS),
+                    "all_required_values_present": True,
+                    "source_fetched_at_utc": (weather_pt.get("_meta") or {}).get("fetched_at_utc"),
+                },
                 "missing_data_warnings": all_warnings,
+            },
+            "forecast_horizon": {
+                "required_forecast_hours": settings.FORECAST_HORIZON_HOURS,
+                "available_forecast_hours": n_horizon,
+                "future_weather_records": future_weather_records,
+                "start_utc": ts_horizon[0].isoformat() if ts_horizon else None,
+                "end_utc": ts_horizon[-1].isoformat() if ts_horizon else None,
             },
             "summary": summary,
             "emissions_diagnostics": {

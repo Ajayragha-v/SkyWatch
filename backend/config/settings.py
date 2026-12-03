@@ -1,4 +1,4 @@
-"""Centralized configuration for BIGCHUNK 2.0 (SkyWatch).
+"""Centralized configuration for SkyWatch.
 
 Loads environment variables from the root `.env` file via `python-dotenv`
 without ever exposing or logging credentials.
@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, Dict, List
 
 from dotenv import load_dotenv
-from pydantic import field_validator
+from pydantic import field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # Project root: .../SkyWatch
@@ -48,7 +48,7 @@ class Settings(BaseSettings):
     )
 
     # Application Metadata
-    PROJECT_NAME: str = "BIGCHUNK 2.0 (SkyWatch)"
+    PROJECT_NAME: str = "SkyWatch"
     VERSION: str = "2.0.0"
     DESCRIPTION: str = (
         "Hybrid Physics-Informed Atmospheric Forecasting System for Delhi-NCR "
@@ -57,7 +57,7 @@ class Settings(BaseSettings):
     HOST: str = "0.0.0.0"
     PORT: int = 8000
     DEBUG: bool = False
-    CORS_ORIGINS: List[str] = ["*"]
+    CORS_ORIGINS: List[str] = ["http://localhost:3000", "http://127.0.0.1:3000"]
 
     @field_validator("DEBUG", mode="before")
     @classmethod
@@ -65,6 +65,13 @@ class Settings(BaseSettings):
         if isinstance(value, str):
             return value.strip().lower() in {"true", "1", "yes", "debug", "dev", "development"}
         return bool(value)
+
+    @model_validator(mode="after")
+    def _validate_cors_policy(self) -> "Settings":
+        self.CORS_ORIGINS = [origin.strip().rstrip("/") for origin in self.CORS_ORIGINS if origin.strip()]
+        if not self.DEBUG and "*" in self.CORS_ORIGINS:
+            raise ValueError("CORS_ORIGINS cannot contain '*' when DEBUG is false.")
+        return self
 
     # API Credentials (all blank by default in .env; never fabricated or logged)
     OPEN_METEO_API_KEY: str = ""
